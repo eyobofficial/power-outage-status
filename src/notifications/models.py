@@ -16,3 +16,22 @@ class TelegramSubscriber(models.Model):
     
     def __str__(self):
         return f"{self.name} - {self.chat_id}"
+
+
+class PowerNotification(models.Model):
+    power_is_on = models.BooleanField()
+    is_sent = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    sent_at = models.DateTimeField(null=True, blank=True)
+    attempts = models.IntegerField(default=0)
+    last_error = models.TextField(blank=True)
+
+    class Meta:
+        verbose_name = "Power Notification"
+        verbose_name_plural = "Power Notifications"
+        ordering = ['-created_at']
+
+    def __str__(self):
+        status = "ON" if self.power_is_on else "OFF"
+        sent = "Sent" if self.is_sent else "Pending"
+        return f"Power {status} - {sent} - {self.created_at}"

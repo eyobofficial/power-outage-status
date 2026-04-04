@@ -2,7 +2,7 @@ import logging
 import requests
 from django.conf import settings
 from django.utils import timezone
-from .models import TelegramSubscriber
+from .models import TelegramSubscriber, PowerNotification
 
 logger = logging.getLogger(__name__)
 
@@ -13,36 +13,44 @@ class TelegramNotificationService:
     def __init__(self):
         self.bot_token = getattr(settings, 'TELEGRAM_BOT_TOKEN', None)
         self.base_url = f"https://api.telegram.org/bot{self.bot_token}" if self.bot_token else None
-    
-    def send_power_status_notification(self, power_status, previous_value=None):
-        """Send notification about power status change to all active subscribers."""
+
+    def send_pending_notifications(self):
+        """Check the last notification and send it if it hasn't been sent yet."""
         if not self.bot_token:
             logger.warning("Telegram bot token not configured. Skipping notification.")
             return
-        
+
+        notification = PowerNotification.objects.order_by('-created_at').first()
+        if notification is None or notification.is_sent:
+            return
+
+        subscribers = TelegramSubscriber.objects.filter(is_active=True)
+        if not subscribers.exists():
+            logger.info("No active Telegram subscribers found.")
+            return
+
+        message = self._prepare_notification_message(notification)
+
         try:
-            # Get all active subscribers
-            subscribers = TelegramSubscriber.objects.filter(is_active=True)
-            
-            if not subscribers.exists():
-                logger.info("No active Telegram subscribers found.")
-                return
-            
-            # Prepare the message
-            message = self._prepare_notification_message(power_status)
-            
-            # Send to all subscribers
             for subscriber in subscribers:
                 self._send_message_to_subscriber(subscriber, message)
-                
-        except Exception as e:
-            logger.error(f"Error sending power status notification: {e}")
-    
-    def _prepare_notification_message(self, power_status) -> str:
-        """Prepare the notification message based on power status."""
-        status = "🟢 ON" if power_status.is_on else "🔴 OFF"
 
-        local_timestamp = timezone.localtime(power_status.last_updated)
+            notification.is_sent = True
+            notification.sent_at = timezone.now()
+            notification.attempts += 1
+            notification.save()
+            logger.info("Power notification sent successfully.")
+        except Exception as e:
+            notification.attempts += 1
+            notification.last_error = str(e)
+            notification.save()
+            logger.error(f"Failed to send power notification: {e}")
+
+    def _prepare_notification_message(self, notification: PowerNotification) -> str:
+        """Prepare the notification message based on a PowerNotification record."""
+        status = "🟢 ON" if notification.power_is_on else "🔴 OFF"
+
+        local_timestamp = timezone.localtime(notification.created_at)
         timestamp = local_timestamp.strftime("%H:%M %b %d, %Y")
         
         message = f"⚡ Power Status: {status}\n"
@@ -51,29 +59,26 @@ class TelegramNotificationService:
         return message
     
     def _send_message_to_subscriber(self, subscriber: TelegramSubscriber, message: str):
-        """Send message to a specific subscriber using synchronous requests."""
-        try:
-            url = f"{self.base_url}/sendMessage"
-            data = {
-                'chat_id': subscriber.chat_id,
-                'text': message,
-                'parse_mode': 'HTML'
-            }
-            
-            response = requests.post(url, data=data, timeout=10)
-            response.raise_for_status()
-            
-            result = response.json()
-            if result.get('ok'):
-                logger.info(f"Notification sent to subscriber {subscriber.chat_id}")
-            else:
-                logger.error(f"Telegram API error for subscriber {subscriber.chat_id}: {result.get('description')}")
-                self._handle_telegram_error(subscriber, result.get('description', ''))
-                
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Failed to send message to subscriber {subscriber.chat_id}: {e}")
-        except Exception as e:
-            logger.error(f"Unexpected error sending message to subscriber {subscriber.chat_id}: {e}")
+        """Send message to a specific subscriber. Raises on failure."""
+        url = f"{self.base_url}/sendMessage"
+        data = {
+            'chat_id': subscriber.chat_id,
+            'text': message,
+            'parse_mode': 'HTML'
+        }
+
+        response = requests.post(url, data=data, timeout=10)
+        response.raise_for_status()
+
+        result = response.json()
+        if result.get('ok'):
+            logger.info(f"Notification sent to subscriber {subscriber.chat_id}")
+        else:
+            description = result.get('description', '')
+            self._handle_telegram_error(subscriber, description)
+            raise RuntimeError(
+                f"Telegram API error for subscriber {subscriber.chat_id}: {description}"
+            )
     
     def _handle_telegram_error(self, subscriber: TelegramSubscriber, error_description: str):
         """Handle Telegram API errors and deactivate subscribers if necessary."""

@@ -19,13 +19,9 @@ class PowerStatus(LifecycleModel):
     
     @hook('after_update', when='is_on', has_changed=True)
     def notify_power_status_change(self):
-        """Send Telegram notification when power status changes."""
+        """Create a pending notification record when power status changes."""
         try:
-            # Import here to avoid circular imports
-            from notifications.services import TelegramNotificationService
-
-            service = TelegramNotificationService()
-            service.send_power_status_notification(self)
-                
+            from notifications.models import PowerNotification
+            PowerNotification.objects.create(power_is_on=self.is_on)
         except Exception as e:
-            logger.error(f"Failed to send Telegram notification: {e}")
+            logger.error(f"Failed to create power notification record: {e}")
