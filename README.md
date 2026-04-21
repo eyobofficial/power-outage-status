@@ -14,20 +14,24 @@ The Power Status Tracker is designed to monitor and log electrical power status 
 - RESTful API for data access
 - SQLite database for data storage
 - **Telegram notifications** for power status changes
+- **NVIDIA Shield auto-sleep** via ADB when power is restored (prevents TV/Shield power-state mismatch)
 
 ## Project Structure
 
 ```
 power-status/
-├── src/                    # Django project source code
-│   ├── power/       # Main Django project
-│   ├── notifications/              # Django applications
-│   └── manage.py          # Django management script
-├── requirements.in         # pip-tools requirements input
-├── pyproject.toml         # Project configuration
-├── .gitignore            # Git ignore rules
-├── LICENSE               # MIT License
-└── README.md             # This file
+├── src/                             # Django project source code
+│   ├── power/                       # Power status tracking app
+│   ├── notifications/               # Telegram notifications app
+│   ├── devices/                     # Device registry (router, TV, NVIDIA Shield, …)
+│   └── manage.py                    # Django management script
+├── check_battery_status.sh          # Cron: detects AC power state
+├── put_nvidia_shield_to_sleep.sh    # Invoked by hook: ADB sleep on power restore
+├── requirements.in                  # pip-tools requirements input
+├── pyproject.toml                   # Project configuration
+├── .gitignore                       # Git ignore rules
+├── LICENSE                          # MIT License
+└── README.md                        # This file
 ```
 
 ## Technology Stack
@@ -160,6 +164,50 @@ To find your chat ID:
 Once configured, the system will automatically send notifications when:
 - Power status changes from ON to OFF or vice versa
 
+## NVIDIA Shield Auto-Sleep
+
+When AC power returns after an outage, the NVIDIA Shield auto-boots but the
+TV does not. This leaves the Shield remote out of sync with the TV. The
+project detects the `off -> on` power transition on `PowerStatus` and sends
+the Shield a `KEYCODE_SLEEP` (223) over ADB so both devices end up off until
+the user manually turns the TV on.
+
+### How it works
+
+- `PowerStatus.put_nvidia_shield_to_sleep` (lifecycle hook, fires only on
+  `is_on` False -> True) looks up the Shield by slug `nvidia-shield` in the
+  `Device` table and launches `put_nvidia_shield_to_sleep.sh <ip>` as a
+  fire-and-forget subprocess.
+- The script ADB-connects to `<ip>:5555`, sends `input keyevent 223`, and
+  disconnects. It retries a few times because the Shield's Wi-Fi may not be
+  up the instant power returns.
+
+### Prerequisites (one-time on the home server)
+
+1. Install ADB: `sudo apt install adb`.
+2. On the Shield: `Settings -> Device Preferences -> Developer options ->
+   Network debugging -> On`. Pair it once from the server with
+   `adb connect 192.168.1.88:5555` and accept the prompt on the TV.
+3. Ensure `put_nvidia_shield_to_sleep.sh` lives at
+   `/home/eyob/power-outage-status/put_nvidia_shield_to_sleep.sh` and is
+   executable (`chmod +x`).
+
+### Configuring the Shield device
+
+The Shield is seeded by a data migration with slug `nvidia-shield` and IP
+`192.168.1.88`. If the Shield's IP changes, update it from Django admin
+(`/admin/devices/device/`) or a shell:
+
+```bash
+python src/manage.py shell -c "
+from devices.models import Device
+Device.objects.filter(slug='nvidia-shield').update(ip_address='192.168.1.xx')
+"
+```
+
+If the Shield device row is missing, the hook logs a warning and exits
+without raising.
+
 ## Development
 
 ### Adding Dependencies
@@ -222,7 +270,7 @@ The project follows a modular Django architecture:
 ## Future Enhancements
 
 - Real-time notifications for power status changes ✅
-- Integration with smart home devices
+- Integration with smart home devices (NVIDIA Shield auto-sleep done)
 - Advanced analytics and reporting
 - Mobile application support
 - Multi-home support 

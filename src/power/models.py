@@ -1,9 +1,19 @@
+import logging
+import subprocess
+from pathlib import Path
+
 from django.db import models
 from django.utils import timezone
 from django_lifecycle import LifecycleModel, hook
-import logging
+
+from devices.models import Device
 
 logger = logging.getLogger(__name__)
+
+NVIDIA_SHIELD_SLUG = "nvidia-shield"
+NVIDIA_SHIELD_SLEEP_SCRIPT = Path(
+    "/home/eyob/power-outage-status/put_nvidia_shield_to_sleep.sh"
+)
 
 
 def _is_outage_tracking_enabled():
@@ -39,6 +49,50 @@ class PowerStatus(LifecycleModel):
             logger.error(f"Failed to create power notification record: {e}")
 
         self._record_outage_event()
+
+    @hook("after_update", when="is_on", has_changed=True, is_now=True)
+    def put_nvidia_shield_to_sleep(self):
+        """
+        After power is restored, send the NVIDIA Shield a KEYCODE_SLEEP via ADB.
+
+        When AC power returns after an outage, the Shield auto-boots but the TV
+        does not, which breaks HDMI-CEC / remote control pairing. This hook looks
+        up the Shield by its known slug in the Device registry and fires a
+        fire-and-forget subprocess that runs the ADB sleep script on the host.
+        Any failure (Shield not registered, missing IP, script missing, or any
+        OS error) is logged and swallowed so that the power-status save is never
+        blocked or rolled back.
+        """
+        try:
+            shield = Device.objects.get(slug=NVIDIA_SHIELD_SLUG)
+        except Device.DoesNotExist:
+            logger.warning(
+                "NVIDIA Shield device (slug=%s) not found; skipping sleep.",
+                NVIDIA_SHIELD_SLUG,
+            )
+            return
+
+        if not shield.ip_address:
+            logger.warning(
+                "NVIDIA Shield has no IP address configured; skipping sleep."
+            )
+            return
+
+        if not NVIDIA_SHIELD_SLEEP_SCRIPT.exists():
+            logger.warning(
+                "Shield sleep script not found at %s", NVIDIA_SHIELD_SLEEP_SCRIPT
+            )
+            return
+
+        try:
+            subprocess.Popen(
+                [str(NVIDIA_SHIELD_SLEEP_SCRIPT), str(shield.ip_address)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+        except Exception as e:
+            logger.error("Failed to put NVIDIA Shield to sleep: %s", e)
 
     def _record_outage_event(self):
         """Create or close a PowerOutageEvent when the waffle flag is active."""
