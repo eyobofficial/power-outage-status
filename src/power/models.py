@@ -64,7 +64,7 @@ class PowerStatus(LifecycleModel):
         blocked or rolled back.
         """
         try:
-            shield = Device.objects.get(slug=NVIDIA_SHIELD_SLUG)
+            shield = Device.objects.get(slug=NVIDIA_SHIELD_SLUG, is_active=True)
         except Device.DoesNotExist:
             logger.warning(
                 "NVIDIA Shield device (slug=%s) not found; skipping sleep.",
