@@ -2,11 +2,17 @@ import calendar
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
+from django.http import JsonResponse
 from django.shortcuts import render
 from django.utils import timezone
 from waffle.decorators import waffle_flag
 
 from .models import PowerOutageEvent, PowerStatus
+
+
+def health_check(request):
+    """Lightweight liveness probe for remote monitoring."""
+    return JsonResponse({"status": "ok"})
 
 
 def home(request):
