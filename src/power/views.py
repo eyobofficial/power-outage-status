@@ -11,8 +11,21 @@ from .models import PowerOutageEvent, PowerStatus
 
 
 def health_check(request):
-    """Lightweight liveness probe for remote monitoring."""
-    return JsonResponse({"status": "ok"})
+    """Liveness probe for remote monitoring.
+
+    Returns 200 only when power is on. If power is off (or the status is
+    unknown) it returns 503 so the remote monitor flags the outage.
+    """
+    try:
+        power_is_on = PowerStatus.objects.get(id=1).is_on
+    except PowerStatus.DoesNotExist:
+        power_is_on = None
+
+    if power_is_on:
+        return JsonResponse({"status": "ok", "power": "on"})
+
+    power = "off" if power_is_on is False else "unknown"
+    return JsonResponse({"status": "down", "power": power}, status=503)
 
 
 def home(request):
