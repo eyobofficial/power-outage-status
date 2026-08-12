@@ -1,10 +1,87 @@
 import logging
+import os
+import subprocess
 import requests
 from django.conf import settings
 from django.utils import timezone
 from .models import TelegramSubscriber, PowerNotification
 
 logger = logging.getLogger(__name__)
+
+SEND_SMS_BIN = "/home/eyob/bin/send-sms"
+MODEM_CONF = os.path.expanduser("~/.config/huawei-modem.conf")
+
+
+class SmsNotificationService:
+    """Send power status changes as SMS via the Huawei modem's send-sms script.
+
+    The destination number comes from ALERT_NUMBER in ~/.config/huawei-modem.conf
+    (the same number the balance guardian alerts), overridable with the
+    SMS_ALERT_NUMBER environment variable. Sent-state is tracked on
+    PowerNotification.sms_* fields, independently of the Telegram channel.
+    """
+
+    def _alert_number(self):
+        if os.environ.get("SMS_ALERT_NUMBER"):
+            return os.environ["SMS_ALERT_NUMBER"]
+        try:
+            with open(MODEM_CONF) as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("ALERT_NUMBER="):
+                        return line.split("=", 1)[1].strip()
+        except OSError as e:
+            logger.warning(f"Could not read modem config {MODEM_CONF}: {e}")
+        return None
+
+    def send_pending_notifications(self):
+        """Send the latest notification by SMS if not already sent by SMS."""
+        notification = PowerNotification.objects.order_by("-created_at").first()
+        if notification is None or notification.sms_sent:
+            return
+
+        number = self._alert_number()
+        if not number:
+            logger.warning("No ALERT_NUMBER configured; skipping SMS notification.")
+            return
+
+        # ✅/❌ instead of Telegram's 🟢/🔴: the modem firmware corrupts
+        # non-BMP emoji (surrogate pairs) in SMS; these are BMP-safe like ⚡.
+        status = "✅ ON" if notification.power_is_on else "❌ OFF"
+        local_timestamp = timezone.localtime(notification.created_at)
+        message = (
+            f"⚡ Power Status: {status}\n"
+            f"Time: {local_timestamp.strftime('%H:%M %b %d, %Y')}"
+        )
+
+        try:
+            subprocess.run(
+                [SEND_SMS_BIN, number, message],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            notification.sms_sent = True
+            notification.sms_sent_at = timezone.now()
+            notification.sms_attempts += 1
+            notification.save()
+            logger.info(f"Power SMS notification sent to {number}.")
+        except subprocess.TimeoutExpired:
+            notification.sms_attempts += 1
+            notification.sms_last_error = "send-sms timed out"
+            notification.save()
+            logger.error("Power SMS notification timed out.")
+        except subprocess.CalledProcessError as e:
+            notification.sms_attempts += 1
+            notification.sms_last_error = (e.stderr or e.stdout or str(e)).strip()
+            notification.save()
+            logger.error(f"Power SMS notification failed: {notification.sms_last_error}")
+        except Exception as e:
+            notification.sms_attempts += 1
+            notification.sms_last_error = str(e)
+            notification.save()
+            logger.error(f"Power SMS notification failed: {e}")
 
 
 class TelegramNotificationService:

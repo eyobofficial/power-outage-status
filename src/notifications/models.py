@@ -25,6 +25,12 @@ class PowerNotification(models.Model):
     sent_at = models.DateTimeField(null=True, blank=True)
     attempts = models.IntegerField(default=0)
     last_error = models.TextField(blank=True)
+    # SMS channel is tracked separately so a failure in one channel
+    # never blocks or duplicates the other.
+    sms_sent = models.BooleanField(default=False)
+    sms_sent_at = models.DateTimeField(null=True, blank=True)
+    sms_attempts = models.IntegerField(default=0)
+    sms_last_error = models.TextField(blank=True)
 
     class Meta:
         verbose_name = "Power Notification"

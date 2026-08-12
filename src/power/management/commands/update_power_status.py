@@ -1,7 +1,7 @@
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 from power.models import PowerStatus
-from notifications.services import TelegramNotificationService
+from notifications.services import SmsNotificationService, TelegramNotificationService
 import logging
 
 logger = logging.getLogger(__name__)
@@ -51,4 +51,7 @@ class Command(BaseCommand):
             raise CommandError(f'Failed to update power status: {e}')
 
         service = TelegramNotificationService()
-        service.send_pending_notifications() 
+        service.send_pending_notifications()
+
+        sms_service = SmsNotificationService()
+        sms_service.send_pending_notifications() 
