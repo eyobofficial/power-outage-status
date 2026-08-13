@@ -164,6 +164,22 @@ To find your chat ID:
 Once configured, the system will automatically send notifications when:
 - Power status changes from ON to OFF or vice versa
 
+## SMS Notifications
+
+Power status changes are also sent by SMS through the Huawei modem's
+`send-sms` helper. Recipients are the union of:
+
+- `ALERT_NUMBER` in `~/.config/huawei-modem.conf` (shared with the balance
+  guardian)
+- `SMS_ALERT_NUMBERS` in `.env` — comma-separated extra numbers, e.g.
+  `SMS_ALERT_NUMBERS=+251911407860`
+
+To verify delivery to every configured number:
+
+```bash
+python src/manage.py send_test_sms
+```
+
 ## NVIDIA Shield Auto-Sleep
 
 When AC power returns after an outage, the NVIDIA Shield auto-boots but the

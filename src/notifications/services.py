@@ -2,6 +2,7 @@ import logging
 import os
 import subprocess
 import requests
+from decouple import config
 from django.conf import settings
 from django.utils import timezone
 from .models import TelegramSubscriber, PowerNotification
@@ -15,24 +16,51 @@ MODEM_CONF = os.path.expanduser("~/.config/huawei-modem.conf")
 class SmsNotificationService:
     """Send power status changes as SMS via the Huawei modem's send-sms script.
 
-    The destination number comes from ALERT_NUMBER in ~/.config/huawei-modem.conf
-    (the same number the balance guardian alerts), overridable with the
-    SMS_ALERT_NUMBER environment variable. Sent-state is tracked on
+    Destination numbers are the union of SMS_ALERT_NUMBERS (comma-separated,
+    from .env or the environment), the legacy SMS_ALERT_NUMBER environment
+    variable, and ALERT_NUMBER in ~/.config/huawei-modem.conf (the same number
+    the balance guardian alerts). Sent-state is tracked on
     PowerNotification.sms_* fields, independently of the Telegram channel.
+    A notification counts as sent only once every number succeeded, so on a
+    partial failure the delivered numbers may receive a duplicate on retry.
     """
 
-    def _alert_number(self):
-        if os.environ.get("SMS_ALERT_NUMBER"):
-            return os.environ["SMS_ALERT_NUMBER"]
+    def _alert_numbers(self):
+        numbers = []
+        for value in (
+            config("SMS_ALERT_NUMBERS", default=""),
+            os.environ.get("SMS_ALERT_NUMBER", ""),
+        ):
+            numbers.extend(n.strip() for n in value.split(",") if n.strip())
         try:
             with open(MODEM_CONF) as f:
                 for line in f:
                     line = line.strip()
                     if line.startswith("ALERT_NUMBER="):
-                        return line.split("=", 1)[1].strip()
+                        number = line.split("=", 1)[1].strip()
+                        if number:
+                            numbers.append(number)
         except OSError as e:
             logger.warning(f"Could not read modem config {MODEM_CONF}: {e}")
-        return None
+        return list(dict.fromkeys(numbers))
+
+    def _send_sms(self, number, message):
+        """Send one SMS. Returns (success, error_detail)."""
+        try:
+            subprocess.run(
+                [SEND_SMS_BIN, number, message],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            return True, None
+        except subprocess.TimeoutExpired:
+            return False, f"{number}: send-sms timed out"
+        except subprocess.CalledProcessError as e:
+            return False, f"{number}: {(e.stderr or e.stdout or str(e)).strip()}"
+        except Exception as e:
+            return False, f"{number}: {e}"
 
     def send_pending_notifications(self):
         """Send the latest notification by SMS if not already sent by SMS."""
@@ -40,9 +68,9 @@ class SmsNotificationService:
         if notification is None or notification.sms_sent:
             return
 
-        number = self._alert_number()
-        if not number:
-            logger.warning("No ALERT_NUMBER configured; skipping SMS notification.")
+        numbers = self._alert_numbers()
+        if not numbers:
+            logger.warning("No SMS alert numbers configured; skipping SMS notification.")
             return
 
         # ✅/❌ instead of Telegram's 🟢/🔴: the modem firmware corrupts
@@ -54,34 +82,40 @@ class SmsNotificationService:
             f"Time: {local_timestamp.strftime('%H:%M %b %d, %Y')}"
         )
 
-        try:
-            subprocess.run(
-                [SEND_SMS_BIN, number, message],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
+        errors = []
+        for number in numbers:
+            success, error = self._send_sms(number, message)
+            if success:
+                logger.info(f"Power SMS notification sent to {number}.")
+            else:
+                errors.append(error)
+                logger.error(f"Power SMS notification failed: {error}")
+
+        notification.sms_attempts += 1
+        if errors:
+            notification.sms_last_error = "; ".join(errors)
+        else:
             notification.sms_sent = True
             notification.sms_sent_at = timezone.now()
-            notification.sms_attempts += 1
-            notification.save()
-            logger.info(f"Power SMS notification sent to {number}.")
-        except subprocess.TimeoutExpired:
-            notification.sms_attempts += 1
-            notification.sms_last_error = "send-sms timed out"
-            notification.save()
-            logger.error("Power SMS notification timed out.")
-        except subprocess.CalledProcessError as e:
-            notification.sms_attempts += 1
-            notification.sms_last_error = (e.stderr or e.stdout or str(e)).strip()
-            notification.save()
-            logger.error(f"Power SMS notification failed: {notification.sms_last_error}")
-        except Exception as e:
-            notification.sms_attempts += 1
-            notification.sms_last_error = str(e)
-            notification.save()
-            logger.error(f"Power SMS notification failed: {e}")
+        notification.save()
+
+    def send_test_message(self):
+        """Send a test SMS to every configured number.
+
+        Returns a list of (number, success, detail) tuples. Does not touch
+        PowerNotification rows.
+        """
+        numbers = self._alert_numbers()
+        message = (
+            "🧪 Test Message\n"
+            "This is a test SMS from your Power Status Tracker. "
+            "If you receive this, SMS notifications are working!"
+        )
+        results = []
+        for number in numbers:
+            success, error = self._send_sms(number, message)
+            results.append((number, success, error or "sent"))
+        return results
 
 
 class TelegramNotificationService:
