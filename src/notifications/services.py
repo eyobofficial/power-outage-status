@@ -1,5 +1,6 @@
 import logging
 import os
+from datetime import timedelta
 import subprocess
 import requests
 from decouple import config
@@ -10,6 +11,12 @@ from .models import TelegramSubscriber, PowerNotification
 logger = logging.getLogger(__name__)
 
 SEND_SMS_BIN = "/home/eyob/bin/send-sms"
+# Retry limits for a failed SMS. Each SMS costs airtime, and hammering the
+# modem every minute risks carrier grey-listing, so failed numbers are retried
+# with exponential backoff (1, 2, 4 ... minutes, capped at SMS_MAX_BACKOFF_MIN)
+# and given up on after SMS_MAX_ATTEMPTS attempts.
+SMS_MAX_ATTEMPTS = config("SMS_MAX_ATTEMPTS", default=10, cast=int)
+SMS_MAX_BACKOFF_MIN = config("SMS_MAX_BACKOFF_MIN", default=60, cast=int)
 MODEM_CONF = os.path.expanduser("~/.config/huawei-modem.conf")
 
 
@@ -21,8 +28,9 @@ class SmsNotificationService:
     variable, and ALERT_NUMBER in ~/.config/huawei-modem.conf (the same number
     the balance guardian alerts). Sent-state is tracked on
     PowerNotification.sms_* fields, independently of the Telegram channel.
-    A notification counts as sent only once every number succeeded, so on a
-    partial failure the delivered numbers may receive a duplicate on retry.
+    Delivery is tracked per number (sms_delivered_to): a retry goes only to
+    the numbers that failed, never again to one that already got the SMS.
+    Retries back off exponentially and stop after SMS_MAX_ATTEMPTS.
     """
 
     def _alert_numbers(self):
@@ -67,11 +75,20 @@ class SmsNotificationService:
         notification = PowerNotification.objects.order_by("-created_at").first()
         if notification is None or notification.sms_sent:
             return
+        if notification.sms_attempts >= SMS_MAX_ATTEMPTS:
+            return  # gave up; error is kept in sms_last_error
+        if notification.sms_attempts and notification.sms_last_attempt_at:
+            backoff = min(2 ** (notification.sms_attempts - 1), SMS_MAX_BACKOFF_MIN)
+            if timezone.now() < notification.sms_last_attempt_at + timedelta(minutes=backoff):
+                return
 
         numbers = self._alert_numbers()
         if not numbers:
             logger.warning("No SMS alert numbers configured; skipping SMS notification.")
             return
+
+        delivered = [n for n in notification.sms_delivered_to.split(",") if n]
+        pending = [n for n in numbers if n not in delivered]
 
         # ✅/❌ instead of Telegram's 🟢/🔴: the modem firmware corrupts
         # non-BMP emoji (surrogate pairs) in SMS; these are BMP-safe like ⚡.
@@ -83,17 +100,25 @@ class SmsNotificationService:
         )
 
         errors = []
-        for number in numbers:
+        for number in pending:
             success, error = self._send_sms(number, message)
             if success:
+                delivered.append(number)
                 logger.info(f"Power SMS notification sent to {number}.")
             else:
                 errors.append(error)
                 logger.error(f"Power SMS notification failed: {error}")
 
         notification.sms_attempts += 1
+        notification.sms_last_attempt_at = timezone.now()
+        notification.sms_delivered_to = ",".join(delivered)
         if errors:
             notification.sms_last_error = "; ".join(errors)
+            if notification.sms_attempts >= SMS_MAX_ATTEMPTS:
+                logger.error(
+                    f"Giving up on SMS for notification {notification.pk} "
+                    f"after {notification.sms_attempts} attempts."
+                )
         else:
             notification.sms_sent = True
             notification.sms_sent_at = timezone.now()

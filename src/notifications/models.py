@@ -31,6 +31,10 @@ class PowerNotification(models.Model):
     sms_sent_at = models.DateTimeField(null=True, blank=True)
     sms_attempts = models.IntegerField(default=0)
     sms_last_error = models.TextField(blank=True)
+    # Comma-separated numbers that already received this notification, so
+    # retries only go to the numbers that failed (each SMS costs airtime).
+    sms_delivered_to = models.TextField(blank=True)
+    sms_last_attempt_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         verbose_name = "Power Notification"
